@@ -16,8 +16,10 @@ oracle-scribe/
 ├── ROADMAP.md                        # Planned features and future enhancements
 ├── scripts/
 │   └── cast_lot.py                   # CLI utility for 3d6 casting and table lookups
-└── resources/
-    └── sortes_homericae.json         # Local 216-entry Homeromanteion dataset (PGM VII. 1–148)
+├── resources/
+│   └── sortes_homericae.json         # Local 216-entry Homeromanteion dataset (PGM VII. 1–148)
+└── tests/
+    └── test_cast_lot.py              # Unit, CLI, dataset integrity, and doc-sync tests
 ```
 
 ---
@@ -55,8 +57,8 @@ Consultations follow a streamlined **Two-Step Turn Protocol** designed to minimi
 
 ### Step 2 — Turn-2 Response Branching
 
-- **Branch A — Threshold or Gated Response (No Verse Drawn):** Triggered when `--hour-only` was run (`MODE 4`) or when `cast_lot.py --check-hour` withholds casting on a `Forbidden Day (Apophras / μὴ χρῶ)` (`Gate: Casting withheld...`). The Scribe omits the 4-part reading template, reports the *Hemeralogia* status and **Next Propitious Window**, and either invites the seeker's query or asks if they wish to wait vs. compel the cast (`--force`).
-- **Branch B — Full Oracular Reading:** Triggered whenever a verse is drawn (`Roll:` and `Utterance:` present) or provided directly (`MODE 3`). The Scribe delivers the complete 4-part reading template below.
+- **Branch A — Threshold or Gated Response (`Branch: A (...)`):** Triggered when `cast_lot.py` outputs `Branch: A (Threshold Check)` (`--hour-only`) or `Branch: A (Forbidden Day Gate)` (`--check-hour` on a Forbidden Day without `--force`). The Scribe omits the 4-part reading template, reports the *Hemeralogia* status and **Next Propitious Window**, and either invites the seeker's query or asks if they wish to wait vs. compel the cast (`--force`).
+- **Branch B — Full Oracular Reading (`Branch: B (Full Reading)`):** Triggered whenever `cast_lot.py` outputs `Branch: B (Full Reading)` (`The Cast:` and `Utterance:` present) or a custom verse is provided directly (`MODE 3`). The Scribe delivers the complete 4-part reading template below.
 
 ---
 
@@ -70,7 +72,8 @@ python3 scripts/cast_lot.py
 ```
 Example output:
 ```text
-Roll: 6-2-5 (Line 191)
+Branch: B (Full Reading)
+The Cast: 6-2-5 (Line 191)
 Greek: ἀλλ' ὄρσευ πόλεμόνδε, καὶ ἄλλους ὄρνυθι λαούς
 Utterance: "But hurry into battle, and rouse the other soldiers."
 Lexicon: ὄρνυμι (ornymi) = to rouse into motion, lead from the front; λαός (laos) = the company of allies awaiting a signal
@@ -102,10 +105,11 @@ python3 scripts/cast_lot.py --roll 1-1-4
 ```
 Example output:
 ```text
+Branch: B (Full Reading)
 Note: Initial roll(s) [1-1-4] fell upon damaged papyrus (lacuna) and were re-cast.
-Shadow Omen (1-1-4, Line 4): [α α δ · · · ]ν[ · · · ] — ...a trace of an ending in -n upon torn papyrus; the voice falls silent before the fourth throw...
+Shadow Omen: 1-1-4 (Line 4) — [α α δ · · · ]ν[ · · · ] — ...a trace of an ending in -n upon torn papyrus; the voice falls silent before the fourth throw...
 
-Roll: 2-3-1 (Line 49)
+The Cast: 2-3-1 (Line 49)
 Greek: ἄλκιμος ἔσσ', ἵνα τίς σε καὶ ὀψιγόνων εὖ εἴπῃ
 Utterance: "be valiant, that later generations may also speak well of you."
 Lexicon: ἄλκιμος (alkimos) = valiant, stout-hearted, courageous in defense; ὀψίγονος (opsigonos) = born hereafter, future generations
@@ -120,6 +124,7 @@ python3 scripts/cast_lot.py --roll 1-1-4 --no-reroll
 - `--json`: Output the result as structured JSON:
   ```json
   {
+    "branch": "B (Full Reading)",
     "line": 216,
     "roll": "6-6-6",
     "utterance": "Don't dare get it into your mind to escape from me, Dolon.",

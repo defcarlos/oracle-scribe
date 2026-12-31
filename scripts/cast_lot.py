@@ -26,11 +26,12 @@ from pathlib import Path
 import re
 import secrets
 import sys
-from typing import Any, Final, Literal, TypedDict
+from typing import Any, Final, Literal, TypeAlias, TypedDict
 
 DICE_COUNT: Final[int] = 3
 DICE_SIDES: Final[int] = 6
 MAX_HEMERALOGIA_DAY: Final[int] = 30
+MAX_REROLL_ATTEMPTS: Final[int] = 100
 RESOURCE_PATH: Final[Path] = (
     Path(__file__).resolve().parent.parent / "resources" / "sortes_homericae.json"
 )
@@ -38,11 +39,16 @@ ROLL_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\s*([1-6])(?:[\s,:-]+([1-6])[\s,:-]+([1-6])|([1-6])([1-6]))\s*$"
 )
 
-type TimeOfDay = Literal["dawn", "noon", "afternoon", "dusk", "deep_night"]
-type HourStatus = Literal[
+TimeOfDay: TypeAlias = Literal["dawn", "noon", "afternoon", "dusk", "deep_night"]
+HourStatus: TypeAlias = Literal[
     "Propitious",
     "Cautionary (Off-Hour)",
     "Forbidden Day (Apophras)",
+]
+BranchMode: TypeAlias = Literal[
+    "A (Threshold Check)",
+    "A (Forbidden Day Gate)",
+    "B (Full Reading)",
 ]
 
 
@@ -167,6 +173,16 @@ class CastResult:
     shadow_omens: tuple[ShadowOmen, ...] = ()
     hour_evaluation: HourEvaluation | None = None
     cast_withheld: bool = False
+    hour_only: bool = False
+
+    @property
+    def branch(self) -> BranchMode:
+        """Explicit response branch for downstream LLM/agent routing."""
+        if self.hour_only:
+            return "A (Threshold Check)"
+        if self.cast_withheld:
+            return "A (Forbidden Day Gate)"
+        return "B (Full Reading)"
 
     @property
     def lacuna_rerolls(self) -> tuple[str, ...]:
@@ -174,11 +190,12 @@ class CastResult:
         return tuple(omen.roll for omen in self.shadow_omens)
 
     def to_dict(self, *, include_ref: bool = False) -> dict[str, Any]:
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = {"branch": self.branch}
         if self.hour_evaluation is not None:
             payload["hemeralogia"] = self.hour_evaluation.to_dict()
         if self.cast_withheld:
             payload["cast_withheld"] = True
+            payload["hour_only"] = self.hour_only
             return payload
 
         payload.update(
@@ -209,7 +226,11 @@ def load_oracle_data(resource_path: Path = RESOURCE_PATH) -> OracleResource:
     if not isinstance(data, dict) or not isinstance(data.get("lots"), dict):
         raise ValueError(f"Malformed oracle table in {resource_path}: missing 'lots' mapping.")
     hemeralogia = data.get("hemeralogia")
-    if not isinstance(hemeralogia, dict) or not isinstance(hemeralogia.get("days"), dict):
+    if (
+        not isinstance(hemeralogia, dict)
+        or not isinstance(hemeralogia.get("days"), dict)
+        or not isinstance(hemeralogia.get("windows"), dict)
+    ):
         raise ValueError(
             f"Malformed oracle table in {resource_path}: missing 'hemeralogia' schedule."
         )
@@ -248,6 +269,32 @@ def _is_hour_in_window(hour_24: int, hours_range: Sequence[Any]) -> bool:
     return any(start <= hour_24 <= end for start, end in _normalize_intervals(hours_range))
 
 
+def _resolve_window_display(
+    windows_map: Mapping[str, HemeralogiaWindow],
+    window_key: str,
+    start_hour: int,
+) -> tuple[str, str]:
+    """Resolve the display label and Greek term for a specific interval start hour."""
+    if window_key == "dawn_and_afternoon":
+        sub_key = "dawn" if start_hour < 12 else "afternoon"
+        info = windows_map[sub_key]
+    else:
+        info = windows_map[window_key]
+    return info["label"], info["greek"]
+
+
+def _format_window_slot(
+    day_prefix: str,
+    day_num: int,
+    start: int,
+    end: int,
+    label: str,
+    greek: str,
+) -> str:
+    """Format a propitious consultation window slot consistently."""
+    return f"{day_prefix} (Day {day_num}), {start:02d}:00–{end:02d}:00 — {label} [{greek}]"
+
+
 def _find_next_propitious_window(
     hemeralogia: HemeralogiaData,
     table_day: int,
@@ -262,12 +309,8 @@ def _find_next_propitious_window(
     today_info = windows_map[today_key]
     for start, end in _normalize_intervals(today_info["hours_range"]):
         if start > current_hour:
-            if today_key == "dawn_and_afternoon":
-                sub_info = windows_map["dawn" if start == 5 else "afternoon"]
-                label, greek = sub_info["label"], sub_info["greek"]
-            else:
-                label, greek = today_info["label"], today_info["greek"]
-            return f"Today (Day {table_day}), {start:02d}:00–{end:02d}:00 — {label} [{greek}]"
+            label, greek = _resolve_window_display(windows_map, today_key, start)
+            return _format_window_slot("Today", table_day, start, end, label, greek)
 
     # 2. Otherwise scan forward across the 30-day cycle
     for offset in range(1, MAX_HEMERALOGIA_DAY + 1):
@@ -280,11 +323,9 @@ def _find_next_propitious_window(
         if not intervals:
             continue
         start, end = intervals[0]
+        label, greek = _resolve_window_display(windows_map, cand_key, start)
         day_prefix = "Tomorrow" if offset == 1 else f"In {offset} days"
-        return (
-            f"{day_prefix} (Day {cand_day}), {start:02d}:00–{end:02d}:00 — "
-            f"{cand_info['label']} [{cand_info['greek']}]"
-        )
+        return _format_window_slot(day_prefix, cand_day, start, end, label, greek)
 
     return "Unknown"
 
@@ -396,9 +437,15 @@ def cast_or_lookup(
         raise KeyError(f"Roll '{roll_key}' not found in oracle table.")
 
     shadow_omens: list[ShadowOmen] = []
+    attempts = 0
     while lots[roll_key]["is_lacuna"] and auto_reroll:
+        if attempts >= MAX_REROLL_ATTEMPTS:
+            raise RuntimeError(
+                f"Exceeded {MAX_REROLL_ATTEMPTS} consecutive lacuna re-rolls."
+            )
         shadow_omens.append(_build_shadow_omen(lots[roll_key]))
         roll_key = roll_3d6()
+        attempts += 1
         if roll_key not in lots:
             raise KeyError(f"Re-rolled key '{roll_key}' not found in oracle table.")
 
@@ -476,23 +523,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_hour_line(heval: HourEvaluation) -> str:
+    """Format a copy-ready summary line for the Hemeralogia hour evaluation."""
+    if heval.prescribed_window_key == "do_not_use":
+        return (
+            f"{heval.status} [{heval.prescribed_greek}] "
+            f"(Day {heval.day_of_month}, {heval.hour_24:02d}:00 {heval.time_of_day})"
+        )
+    return (
+        f"{heval.status} — {heval.prescribed_label} [{heval.prescribed_greek}] "
+        f"(Day {heval.day_of_month}, {heval.hour_24:02d}:00 {heval.time_of_day})"
+    )
+
+
 def format_text_output(result: CastResult, *, include_ref: bool = False) -> str:
     """Format a CastResult for human/agent CLI consumption."""
-    lines: list[str] = []
+    lines: list[str] = [f"Branch: {result.branch}"]
     if result.hour_evaluation is not None:
         heval = result.hour_evaluation
-        lines.append(
-            f"Hemeralogia (PGM VII. 155-167): Day {heval.day_of_month}, Hour {heval.hour_24:02d}:00 "
-            f"({heval.time_of_day}) — {heval.status}"
-        )
-        lines.append(
-            f"Prescribed Window: {heval.prescribed_label} [{heval.prescribed_greek}]"
-        )
+        lines.append(f"The Hour: {_format_hour_line(heval)}")
         lines.append(f"Hour Counsel: {heval.counsel}")
         if heval.next_propitious_window is not None:
             lines.append(f"Next Propitious Window: {heval.next_propitious_window}")
         if result.cast_withheld:
-            if heval.status == "Forbidden Day (Apophras)":
+            if not result.hour_only and heval.status == "Forbidden Day (Apophras)":
                 lines.append(
                     "Gate: Casting withheld on a Forbidden Day (μὴ χρῶ). "
                     "Pass --force only if the seeker explicitly insists on overriding the threshold."
@@ -507,11 +561,11 @@ def format_text_output(result: CastResult, *, include_ref: bool = False) -> str:
         )
         for omen in result.shadow_omens:
             lines.append(
-                f"Shadow Omen ({omen.roll}, Line {omen.line}): {omen.greek_fragment} — {omen.whisper}"
+                f"Shadow Omen: {omen.roll} (Line {omen.line}) — {omen.greek_fragment} — {omen.whisper}"
             )
         lines.append("")
 
-    lines.append(f"Roll: {result.roll} (Line {result.line})")
+    lines.append(f"The Cast: {result.roll} (Line {result.line})")
     if result.is_lacuna:
         lines.append("Utterance: [Lacuna — the papyrus fragment for this roll is lost]")
         if result.fragment is not None:
@@ -569,6 +623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 is_lacuna=False,
                 hour_evaluation=hour_eval,
                 cast_withheld=True,
+                hour_only=args.hour_only,
             )
         else:
             result = cast_or_lookup(
@@ -578,7 +633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_ref=args.include_ref,
                 hour_evaluation=hour_eval,
             )
-    except (ValueError, KeyError, FileNotFoundError, json.JSONDecodeError) as exc:
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
